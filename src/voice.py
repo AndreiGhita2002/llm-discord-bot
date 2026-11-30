@@ -412,35 +412,10 @@ def _blocking_search(query: str, count: int = SEARCH_RESULTS) -> list[dict]:
     return [e for e in ((info or {}).get("entries") or []) if e and _entry_url(e)]
 
 
-def _first_within_limit(entries: list[dict]) -> dict:
-    """The first search result under the duration limit, else the top one (which the caller
-    then rejects as too long, with the usual message)."""
-    return next((e for e in entries if not _too_long(e.get("duration"))), entries[0])
-
-
-def _blocking_resolve(target: str) -> dict:
-    """Run yt-dlp for a URL or a search phrase and return the chosen entry's info dict.
-
-    BLOCKING - always call via asyncio.to_thread. Anything starting with http(s) is passed
-    straight through (so direct links, and any other site yt-dlp supports, work too). A bare
-    phrase is searched, and the first of the top SEARCH_RESULTS hits within the duration limit
-    is used - so "!play <song>" whose top hit is a 10-hour loop plays the song instead of
-    refusing.
-    """
-    if not _URL_RE.match(target):
-        entries = _blocking_search(target)
-        if not entries:
-            raise LookupError("no results")
-        pick = _first_within_limit(entries)
-        if pick is not entries[0]:
-            log.info(f"Top hit for {target!r} ({entries[0].get('title')!r}, "
-                     f"{_format_duration(entries[0].get('duration'))}) is over the length "
-                     f"limit; playing result #{entries.index(pick) + 1} {pick.get('title')!r}")
-        target = _entry_url(pick)
-
+def _extract_one(target: str) -> dict:
+    """Full yt-dlp extraction of one URL; a link that turns out to be a list gives its first entry."""
     with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
         info = ydl.extract_info(target, download=False)
-
     if not info:
         raise LookupError("no results")
     if "entries" in info:  # a link that turned out to be a list -> take the first entry
@@ -449,6 +424,54 @@ def _blocking_resolve(target: str) -> dict:
             raise LookupError("no results")
         info = entries[0]
     return info
+
+
+# Failures that belong to ONE video, so a different search result may well play. Explicit songs
+# are the usual case: the official video is age-restricted (needs a signed-in account), but the
+# lyric video or audio upload often isn't. Anything else - notably a bot check, which blocks
+# every video alike - is raised at once rather than burning a lookup per result.
+_SKIPPABLE_KINDS = frozenset({"age-gated", "unavailable"})
+
+
+def _blocking_resolve(target: str) -> dict:
+    """Run yt-dlp for a URL or a search phrase and return the chosen entry's info dict.
+
+    BLOCKING - always call via asyncio.to_thread. Anything starting with http(s) is passed
+    straight through (so direct links, and any other site yt-dlp supports, work too). A bare
+    phrase is searched, and the top SEARCH_RESULTS hits within the duration limit are tried in
+    order - so "!play <song>" whose top hit is a 10-hour loop, or an age-restricted video, plays
+    the next suitable result instead of refusing. If none is within the limit, the top hit is
+    returned for the caller to reject as too long, with the usual message.
+    """
+    if _URL_RE.match(target):
+        return _extract_one(target)
+
+    entries = _blocking_search(target)
+    if not entries:
+        raise LookupError("no results")
+    candidates = [e for e in entries if not _too_long(e.get("duration"))] or entries[:1]
+
+    first_error: Optional[Exception] = None
+    for entry in candidates:
+        try:
+            info = _extract_one(_entry_url(entry))
+        except LookupError as e:
+            first_error = first_error or e
+            continue
+        except Exception as e:
+            kind, _ = classify_youtube_error(e)
+            if kind not in _SKIPPABLE_KINDS:
+                raise
+            log.info(f"Skipping search result {entry.get('title')!r} for {target!r} [{kind}]")
+            first_error = first_error or e
+            continue
+        if entry is not entries[0]:
+            log.info(f"Top hit for {target!r} ({entries[0].get('title')!r}) was over the length "
+                     f"limit or unplayable; playing result #{entries.index(entry) + 1} "
+                     f"{entry.get('title')!r}")
+        return info
+    # Nothing played: surface the first error so classify_youtube_error() can explain it.
+    raise first_error or LookupError("no results")
 
 
 def _stream_url_from(info: dict) -> str:

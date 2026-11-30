@@ -178,6 +178,7 @@ class FakeYDL:
     """Stands in for yt_dlp.YoutubeDL: records the full resolve, serves canned search hits."""
     search_hits: list = []
     resolved: list = []
+    failures: dict = {}   # watch URL -> exception its full resolve raises
 
     def __init__(self, opts):
         self.opts = opts
@@ -192,12 +193,14 @@ class FakeYDL:
         if target.startswith("ytsearch"):
             return {"entries": list(FakeYDL.search_hits)}
         FakeYDL.resolved.append(target)
+        if target in FakeYDL.failures:
+            raise FakeYDL.failures[target]
         return {"title": target, "url": "media://" + target, "duration": 200,
                 "webpage_url": target}
 
 
-def with_fake_ytdlp(hits):
-    FakeYDL.search_hits, FakeYDL.resolved = hits, []
+def with_fake_ytdlp(hits, failures=None):
+    FakeYDL.search_hits, FakeYDL.resolved, FakeYDL.failures = hits, [], dict(failures or {})
     voice.yt_dlp = SimpleNamespace(YoutubeDL=FakeYDL)
 
 
@@ -224,6 +227,65 @@ async def play_falls_back_to_the_top_hit_when_nothing_fits_so_it_is_refused_norm
     with_fake_ytdlp([yt("Loop A", 36000, "L", "a"), yt("Loop B", 40000, "L", "b")])
     voice._blocking_resolve("song")
     assert FakeYDL.resolved == ["https://www.youtube.com/watch?v=a"]
+
+
+AGE_GATE = Exception("ERROR: [youtube] mv: Sign in to confirm your age. Use --cookies ...")
+BOT_CHECK = Exception("ERROR: [youtube] mv: Sign in to confirm you're not a bot.")
+
+
+def watch(video_id):
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+@check
+async def play_skips_an_age_restricted_top_hit():
+    # Explicit songs: the official video is age-gated, the audio upload usually isn't.
+    voice.MAX_DURATION_MINUTES = 60
+    with_fake_ytdlp([yt("Song (Official Video)", 200, "Artist", "mv"),
+                     yt("Song (Audio)", 200, "Artist", "audio")],
+                    failures={watch("mv"): AGE_GATE})
+    info = voice._blocking_resolve("song")
+    assert info["webpage_url"] == watch("audio"), info
+    assert FakeYDL.resolved == [watch("mv"), watch("audio")], FakeYDL.resolved
+
+
+@check
+async def a_bot_check_fails_at_once_instead_of_trying_every_result():
+    voice.MAX_DURATION_MINUTES = 60
+    with_fake_ytdlp([yt("Song", 200, "A", "mv"), yt("Song (Audio)", 200, "A", "audio")],
+                    failures={watch("mv"): BOT_CHECK})
+    try:
+        voice._blocking_resolve("song")
+    except Exception as exc:
+        assert exc is BOT_CHECK, exc
+    else:
+        raise AssertionError("expected the bot check to be raised")
+    assert FakeYDL.resolved == [watch("mv")], FakeYDL.resolved
+
+
+@check
+async def when_every_result_is_age_restricted_the_age_gate_is_reported():
+    voice.MAX_DURATION_MINUTES = 60
+    with_fake_ytdlp([yt("Song", 200, "A", "a"), yt("Song (Audio)", 200, "A", "b")],
+                    failures={watch("a"): AGE_GATE, watch("b"): AGE_GATE})
+    try:
+        voice._blocking_resolve("song")
+    except Exception as exc:
+        assert voice.classify_youtube_error(exc)[0] == "age-gated", exc
+    else:
+        raise AssertionError("expected the age gate to be raised")
+
+
+@check
+async def an_age_restricted_link_is_not_swapped_for_something_else():
+    with_fake_ytdlp([], failures={watch("gated"): AGE_GATE})
+    try:
+        voice._blocking_resolve(watch("gated"))
+    except Exception as exc:
+        assert exc is AGE_GATE, exc
+    else:
+        raise AssertionError("expected the age gate to be raised")
+    assert FakeYDL.resolved == [watch("gated")], FakeYDL.resolved
 
 
 @check

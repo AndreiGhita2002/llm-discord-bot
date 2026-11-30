@@ -231,6 +231,13 @@ than deterministic, the report is a pass *rate*: treat a single run as noise.
 
 ## Changelog
 
+### v0.2.13
+
+- **Explicit songs play more often**: when a search's top YouTube result is age-restricted
+  (common for explicit tracks), `!play` and Kronk now try the next results instead of giving
+  up - the audio or lyric upload often isn't restricted. Direct links still play exactly what
+  you linked.
+
 ### v0.2.12
 
 - **`!move <from> [to]`** reorders the queue: `!move 5 1` moves the fifth track to the front,
