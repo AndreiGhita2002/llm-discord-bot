@@ -41,6 +41,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from typing import Optional
+from urllib.parse import quote_plus
 
 import discord
 
@@ -412,6 +413,27 @@ def _blocking_search(query: str, count: int = SEARCH_RESULTS) -> list[dict]:
     return [e for e in ((info or {}).get("entries") or []) if e and _entry_url(e)]
 
 
+def _blocking_music_search(query: str, count: int = SEARCH_RESULTS) -> list[dict]:
+    """The top `count` YouTube Music song results, as flat entries. BLOCKING.
+
+    Searched before regular YouTube by _blocking_resolve: it returns the track itself, and
+    logged-out YouTube search silently returns nothing for many explicit-sounding queries
+    ("striptease twigs", "treat me like a slut") that this finds. Its flat entries carry only a
+    title and video id - no duration or channel - so they're fine to resolve but NOT fit for
+    ranking (the !search picker and the Spotify matcher both lean on duration).
+    """
+    url = f"https://music.youtube.com/search?q={quote_plus(query)}#songs"
+    with yt_dlp.YoutubeDL(_ydl_opts(extract_flat=True, playlistend=count)) as ydl:
+        info = ydl.extract_info(url, download=False)
+    entries = []
+    for entry in ((info or {}).get("entries") or [])[:count]:
+        if entry and entry.get("id"):
+            # music.youtube.com/watch links resolve fine, but post the normal YouTube link.
+            entries.append({**entry, "url": f"https://www.youtube.com/watch?v={entry['id']}",
+                            "webpage_url": None})
+    return entries
+
+
 def _extract_one(target: str) -> dict:
     """Full yt-dlp extraction of one URL; a link that turns out to be a list gives its first entry."""
     with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
@@ -433,45 +455,125 @@ def _extract_one(target: str) -> dict:
 _SKIPPABLE_KINDS = frozenset({"age-gated", "unavailable"})
 
 
-def _blocking_resolve(target: str) -> dict:
-    """Run yt-dlp for a URL or a search phrase and return the chosen entry's info dict.
+# Words that say nothing about WHICH song: ignored when checking a Music hit against the query.
+_FILLER_WORDS = frozenset(
+    "a an the by of and feat ft featuring song songs music official video audio lyrics lyric "
+    "play please version hd".split())
 
-    BLOCKING - always call via asyncio.to_thread. Anything starting with http(s) is passed
-    straight through (so direct links, and any other site yt-dlp supports, work too). A bare
-    phrase is searched, and the top SEARCH_RESULTS hits within the duration limit are tried in
-    order - so "!play <song>" whose top hit is a 10-hour loop, or an age-restricted video, plays
-    the next suitable result instead of refusing. If none is within the limit, the top hit is
-    returned for the caller to reject as too long, with the usual message.
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[0-9a-z]+", (text or "").lower())
+
+
+def _covers_query(query: str, info: dict) -> bool:
+    """True when every meaningful word of `query` appears in the track's title, artist or album.
+
+    YouTube Music nearly always returns SOME song, so without this a search for a video ("minecraft
+    parody fallen kingdom") plays whichever song shares a word with it ("Biome - Minecraft Parody").
+    Strict on purpose: a query that isn't fully a song's name goes to regular YouTube, which
+    handles videos, typos and loose phrasing well. Matching is by substring of the squashed
+    text, so "mr brightside" matches "Mr. Brightside" and "twigs" matches "FKA twigs".
     """
-    if _URL_RE.match(target):
-        return _extract_one(target)
+    fields = [info.get(k) for k in ("title", "track", "alt_title", "uploader", "channel",
+                                    "artist", "creator", "album")]
+    fields += list(info.get("artists") or []) + list(info.get("creators") or [])
+    haystack = "".join(_words(" ".join(str(f) for f in fields if f)))
+    wanted = [w for w in _words(query) if w not in _FILLER_WORDS]
+    return all(w in haystack for w in wanted)
 
-    entries = _blocking_search(target)
-    if not entries:
-        raise LookupError("no results")
-    candidates = [e for e in entries if not _too_long(e.get("duration"))] or entries[:1]
 
-    first_error: Optional[Exception] = None
-    for entry in candidates:
+def _first_playable(target: str, entries: list[dict], source: str,
+                    check_relevance: bool = False) -> dict:
+    """Resolve `entries` in order and return the first that plays within the length limit.
+
+    Returns a dict with "info" (the pick, or None) plus fallbacks for the caller: "error" (first
+    per-video failure), "over_info"/"over_entry" (first hit over the limit, resolved or not)
+    and "weak" (a playable hit that failed the relevance check). Entries over the limit by their
+    flat duration are skipped unresolved; YouTube Music entries have no flat duration, so their
+    length is checked after resolving. Per-video failures (_SKIPPABLE_KINDS) move on to the next
+    entry; anything else is raised. With `check_relevance`, the first hit that plays but doesn't
+    cover the query ends the search - lower-ranked hits are even less likely to be it, and each
+    costs a resolve.
+    """
+    out = {"info": None, "error": None, "over_info": None, "over_entry": None, "weak": None}
+    for rank, entry in enumerate(entries, 1):
+        if _too_long(entry.get("duration")):
+            out["over_entry"] = out["over_entry"] or entry
+            continue
         try:
             info = _extract_one(_entry_url(entry))
         except LookupError as e:
-            first_error = first_error or e
+            out["error"] = out["error"] or e
             continue
         except Exception as e:
             kind, _ = classify_youtube_error(e)
             if kind not in _SKIPPABLE_KINDS:
                 raise
-            log.info(f"Skipping search result {entry.get('title')!r} for {target!r} [{kind}]")
-            first_error = first_error or e
+            log.info(f"Skipping {source} result {entry.get('title')!r} for {target!r} [{kind}]")
+            out["error"] = out["error"] or e
             continue
-        if entry is not entries[0]:
-            log.info(f"Top hit for {target!r} ({entries[0].get('title')!r}) was over the length "
-                     f"limit or unplayable; playing result #{entries.index(entry) + 1} "
-                     f"{entry.get('title')!r}")
-        return info
+        if _too_long(info.get("duration")):
+            out["over_info"] = out["over_info"] or info
+            continue
+        if check_relevance and not _covers_query(target, info):
+            log.info(f"{source} hit {info.get('title')!r} by {info.get('uploader')!r} doesn't "
+                     f"match {target!r}; trying elsewhere")
+            out["weak"] = info
+            return out
+        if rank > 1:
+            log.info(f"{source}: top hits for {target!r} were over the length limit or "
+                     f"unplayable; playing result #{rank} {entry.get('title')!r}")
+        out["info"] = info
+        return out
+    return out
+
+
+def _blocking_resolve(target: str) -> dict:
+    """Run yt-dlp for a URL or a search phrase and return the chosen entry's info dict.
+
+    BLOCKING - always call via asyncio.to_thread. Anything starting with http(s) is passed
+    straight through (so direct links, and any other site yt-dlp supports, work too). A bare
+    phrase searches YouTube Music's songs FIRST - it returns the actual track rather than a
+    music video, and finds explicit songs that logged-out YouTube search hides - but only takes
+    a hit whose title/artist/album covers every word of the query (_covers_query). Otherwise
+    regular YouTube is searched; a Music hit that failed the check is the last resort when
+    YouTube has nothing. Within each, the top SEARCH_RESULTS hits are tried in order, skipping
+    ones over the length limit or age-restricted. If every hit is over the limit, the first
+    one is returned for the caller to refuse as too long.
+    """
+    if _URL_RE.match(target):
+        return _extract_one(target)
+
+    fallback = {"error": None, "over_info": None, "over_entry": None, "weak": None}
+    for source, search in (("YouTube Music", _blocking_music_search),
+                           ("YouTube", _blocking_search)):
+        try:
+            entries = search(target)
+        except Exception as e:
+            if search is _blocking_search:
+                raise
+            log.info(f"YouTube Music search failed for {target!r}: {str(e)[:200]}")
+            continue
+        if not entries:
+            log.info(f"{source} found nothing for {target!r}")
+            continue
+        out = _first_playable(target, entries, source,
+                              check_relevance=search is _blocking_music_search)
+        if out["info"] is not None:
+            return out["info"]
+        for key in fallback:
+            fallback[key] = fallback[key] or out[key]
+
+    if fallback["weak"] is not None:
+        log.info(f"YouTube had nothing playable for {target!r}; using the YouTube Music hit "
+                 f"{fallback['weak'].get('title')!r} after all")
+        return fallback["weak"]
+    if fallback["over_info"] is not None:   # refused by the caller with the usual too_long message
+        return fallback["over_info"]
+    if fallback["over_entry"] is not None:
+        return _extract_one(_entry_url(fallback["over_entry"]))
     # Nothing played: surface the first error so classify_youtube_error() can explain it.
-    raise first_error or LookupError("no results")
+    raise fallback["error"] or LookupError("no results")
 
 
 def _stream_url_from(info: dict) -> str:

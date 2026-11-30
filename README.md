@@ -237,6 +237,11 @@ than deterministic, the report is a pass *rate*: treat a single run as noise.
   (common for explicit tracks), `!play` and Kronk now try the next results instead of giving
   up - the audio or lyric upload often isn't restricted. Direct links still play exactly what
   you linked.
+- **`!play` searches YouTube Music first**, then regular YouTube. You get the song itself
+  rather than the music video, and explicit songs YouTube's search quietly hides
+  ("striptease twigs", "treat me like a slut") are found. A Music result is only used when it
+  matches every word you searched, so videos ("minecraft parody fallen kingdom", "mkbhd iphone
+  review") still come from regular YouTube.
 
 ### v0.2.12
 

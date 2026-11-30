@@ -179,6 +179,11 @@ class FakeYDL:
     search_hits: list = []
     resolved: list = []
     failures: dict = {}   # watch URL -> exception its full resolve raises
+    music_hits: list = []  # YouTube Music song search results
+    music_searches: list = []
+    yt_searches: list = []
+    durations: dict = {}   # watch URL -> duration its full resolve reports (default 200)
+    infos: dict = {}       # watch URL -> extra fields its full resolve reports (title, uploader)
 
     def __init__(self, opts):
         self.opts = opts
@@ -191,16 +196,27 @@ class FakeYDL:
 
     def extract_info(self, target, download=False):
         if target.startswith("ytsearch"):
+            FakeYDL.yt_searches.append(target)
             return {"entries": list(FakeYDL.search_hits)}
+        if target.startswith("https://music.youtube.com/search"):
+            FakeYDL.music_searches.append(target)
+            return {"entries": list(FakeYDL.music_hits)}
         FakeYDL.resolved.append(target)
         if target in FakeYDL.failures:
             raise FakeYDL.failures[target]
-        return {"title": target, "url": "media://" + target, "duration": 200,
+        return {"title": target, "url": "media://" + target,
+                "duration": FakeYDL.durations.get(target, 200), **FakeYDL.infos.get(target, {}),
                 "webpage_url": target}
 
 
-def with_fake_ytdlp(hits, failures=None):
+def with_fake_ytdlp(hits, failures=None, music_hits=None, durations=None):
     FakeYDL.search_hits, FakeYDL.resolved, FakeYDL.failures = hits, [], dict(failures or {})
+    FakeYDL.music_hits, FakeYDL.music_searches, FakeYDL.yt_searches = list(music_hits or []), [], []
+    FakeYDL.durations = dict(durations or {})
+    # A resolved Music hit reports its real title and artist, as yt-dlp's would.
+    FakeYDL.infos = {f"https://www.youtube.com/watch?v={h['id']}":
+                     {"title": h["title"], "uploader": h.get("artist", "")}
+                     for h in FakeYDL.music_hits}
     voice.yt_dlp = SimpleNamespace(YoutubeDL=FakeYDL)
 
 
@@ -274,6 +290,92 @@ async def when_every_result_is_age_restricted_the_age_gate_is_reported():
         assert voice.classify_youtube_error(exc)[0] == "age-gated", exc
     else:
         raise AssertionError("expected the age gate to be raised")
+
+
+def music_hit(title, video_id, artist=""):
+    """Shaped like a flat YouTube Music song result: title and id, no duration or channel.
+    (`artist` isn't in the flat entry - the fake reports it when the hit is resolved.)"""
+    return {"id": video_id, "title": title, "ie_key": "Youtube", "artist": artist,
+            "url": f"https://music.youtube.com/watch?v={video_id}"}
+
+
+@check
+async def youtube_music_is_searched_first():
+    with_fake_ytdlp([yt("Song (Official Video)", 200, "Artist", "mv")],
+                    music_hits=[music_hit("Song", "track")])
+    info = voice._blocking_resolve("song")
+    assert FakeYDL.resolved == [watch("track")], FakeYDL.resolved   # www link, not music.
+    assert info["webpage_url"] == watch("track"), info
+    assert FakeYDL.yt_searches == [], FakeYDL.yt_searches   # YouTube never asked
+
+
+@check
+async def youtube_is_searched_when_youtube_music_has_nothing():
+    with_fake_ytdlp([yt("Some video", 200, "Channel", "vid")], music_hits=[])
+    voice._blocking_resolve("a podcast episode")
+    assert FakeYDL.resolved == [watch("vid")], FakeYDL.resolved
+
+
+@check
+async def youtube_is_searched_when_every_youtube_music_hit_is_age_restricted():
+    with_fake_ytdlp([yt("Song (Audio)", 200, "Artist", "audio")],
+                    music_hits=[music_hit("Song", "gated")], failures={watch("gated"): AGE_GATE})
+    voice._blocking_resolve("song")
+    assert FakeYDL.resolved == [watch("gated"), watch("audio")], FakeYDL.resolved
+
+
+@check
+async def an_over_long_youtube_music_hit_gives_way_to_the_next():
+    # Music results have no length until resolved, so the limit is checked after resolving.
+    voice.MAX_DURATION_MINUTES = 60
+    with_fake_ytdlp([], music_hits=[music_hit("Song (10 hours)", "loop"), music_hit("Song", "s")],
+                    durations={watch("loop"): 36000})
+    info = voice._blocking_resolve("song")
+    assert info["webpage_url"] == watch("s"), info
+
+
+@check
+async def a_youtube_music_hit_that_doesnt_match_gives_way_to_the_youtube_video():
+    # Music nearly always returns SOME song; a video search must still get the video.
+    with_fake_ytdlp([yt("Fallen Kingdom - A Minecraft Parody", 300, "CaptainSparklez", "fk")],
+                    music_hits=[music_hit("Biome - Minecraft Parody", "biome", "ItsAllMinecraft")])
+    info = voice._blocking_resolve("minecraft parody fallen kingdom")
+    assert info["webpage_url"] == watch("fk"), info
+    assert FakeYDL.resolved == [watch("biome"), watch("fk")], FakeYDL.resolved
+
+
+@check
+async def the_artist_counts_toward_a_youtube_music_match():
+    with_fake_ytdlp([yt("other", 200, "x", "yt")],
+                    music_hits=[music_hit("Striptease", "st", "FKA twigs")])
+    assert voice._blocking_resolve("striptease twigs")["webpage_url"] == watch("st")
+    assert FakeYDL.yt_searches == [], FakeYDL.yt_searches
+
+
+@check
+async def filler_words_and_punctuation_dont_block_a_match():
+    with_fake_ytdlp([yt("other", 200, "x", "yt")],
+                    music_hits=[music_hit("Mr. Brightside", "mb", "The Killers")])
+    assert voice._blocking_resolve("play mr brightside by the killers (official audio)"
+                                   )["webpage_url"] == watch("mb")
+
+
+@check
+async def a_non_matching_music_hit_is_the_last_resort_when_youtube_has_nothing():
+    # Explicit songs YouTube search hides: a loosely phrased query still finds the track.
+    with_fake_ytdlp([], music_hits=[music_hit("Treat Me Like A Slut", "tm", "Kim Petras")])
+    assert voice._blocking_resolve("that kim petras slut song")["webpage_url"] == watch("tm")
+
+
+@check
+async def nothing_on_either_search_is_still_no_results():
+    with_fake_ytdlp([], music_hits=[])
+    try:
+        voice._blocking_resolve("asdfghjkl")
+    except LookupError:
+        pass
+    else:
+        raise AssertionError("expected LookupError")
 
 
 @check

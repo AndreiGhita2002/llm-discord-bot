@@ -516,6 +516,29 @@ lyric upload isn't, and flat search can't tell which is which. A bot check is ra
 message still names the real reason. Links never fall back. A SoundCloud fallback was built
 and dropped by choice: its top hit was often a different artist's song with the same title.
 
+**YouTube Music first, YouTube second** (`_blocking_music_search`, chosen by the user): a
+`!play <phrase>` / `queue_song` search tries YouTube Music's SONG results first
+(`music.youtube.com/search?q=...#songs`), then regular YouTube if Music has nothing playable
+(no results, or every hit age-gated / unavailable / over the limit). Music returns the track
+itself rather than a music video, and finds explicit songs that logged-out YouTube search
+SILENTLY RETURNS NOTHING for - "striptease twigs" and "treat me like a slut" both gave 0 YouTube
+results with no error, so users just saw "found zilch". Music results resolve as ordinary watch
+URLs (the bot posts the www.youtube.com link). Their flat entries carry no duration or channel,
+so `_first_playable` re-checks the length limit AFTER resolving, and the `!search` picker and
+Spotify matcher (which rank on duration) still use regular YouTube search only.
+
+**Relevance check** (`_covers_query`): Music nearly always returns SOME song, so without a
+check a video search plays whatever shares a word with it - live, "minecraft parody fallen
+kingdom" played "Biome - Minecraft Parody" and "mkbhd iphone review" a song called "IPHONE".
+So a Music hit is only taken when EVERY non-filler query word appears (as a substring of the
+squashed text) in its title / artist / uploader / album, which needs the RESOLVED info - flat
+Music entries have no artist. Strict on purpose, per the user: anything that isn't plainly a
+song's name goes to YouTube, which handles videos and loose phrasing. The first playable Music
+hit that fails the check ends the Music pass (lower hits are less likely, and each costs a
+resolve) and is kept as the LAST RESORT if YouTube has nothing - that's what keeps "that kim
+petras slut song" working when YouTube search hides it. Cost: a rejected Music hit wastes one
+resolve, so video searches take ~9s instead of ~4-5s.
+
 **`!search <phrase>`** (`offer_search` + `SearchPicker`): posts the top `SEARCH_RESULTS` with
 numbered buttons (a `discord.ui.View` - works on the bare `discord.Client`). Only the person who
 searched can pick; results over the limit get a disabled button; a double click is ignored
@@ -599,6 +622,8 @@ announcements - neutral defaults in `DEFAULT_MESSAGES`, Kronk-voiced overrides i
 [x] Age-restricted videos were classified as `bot-check` ("set voice.cookies_file to fix") because the bot-check needle `"sign in to confirm"` also matches "Sign in to confirm your age". Fixed by ordering + a `"not a bot"` needle; regression test in test_music.py.
 [ ] Known-cause resolve failures are logged as "Unexpected YouTube response" at ERROR in `enqueue_request` and `offer_search`, even when `classify_youtube_error` recognised them (age-gated, unavailable). Only `unexpected` should be ERROR; known kinds should be WARNING without the "Unexpected" wording, so normal outcomes stop landing in the Discord log channel as alarms.
 [x] For a search PHRASE (not a link), results that fail as age-gated/unavailable give way to the next of the 5 search hits; links still fail with the precise reason. Tests in test_music.py.
+[ ] Video searches via `!play` are ~2x slower (~9s) since the Music-first order: the Music hit is resolved, fails `_covers_query`, then YouTube is searched and resolved. If it matters, pre-reject on the flat title when it shares NO query word, or run the two searches concurrently.
+[ ] `!search` and Spotify matching use regular YouTube search only, so an explicit query YouTube search hides still shows no results there (see "YouTube Music first, YouTube second"). Fixing it means filling in duration/channel for those entries (YT Music flat results lack them) or resolving each one, which costs a request per result.
 [ ] Age-restricted songs still fail when EVERY search hit is gated, or when logged-out search hides the song entirely (seen live with some explicit queries). The fix is `voice.cookies_file` from an age-verified throwaway Google account - not yet set on the host.
 [ ] Song queue improvements: the basics are already in (`GuildPlayer.queue`, in-order playback, paged `!queue`, `!skip`, `!move`, `!remove`, playlists). Missing: shuffle and loop/repeat modes, a "up next" hint when a track ends, and persisting the queue across restarts the way reminders are persisted.
 [x] Expose music to the LLM: the `queue_song` tool lets the model queue tracks ("kronk, put on some jazz"). It routes through `voice.enqueue_request()`, the same path `!play` uses, so the model can't bypass the duration limit, queue cap or permission checks, and it only ever plays in the channel it's already in or joins the *requester's* current one - never one of its own choosing. Gated off entirely when voice playback isn't available.
