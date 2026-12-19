@@ -470,7 +470,7 @@ by the model. `connect()` is bounded by `CONNECT_TIMEOUT`; on the tool path a ha
 would otherwise stall the whole agentic loop.
 
 **YouTube player client (READ THIS WHEN PLAYBACK BREAKS)**: `voice.player_clients` (default
-`["android"]`) controls which YouTube client yt-dlp impersonates. YouTube ties the media URL it
+`["visionos"]`) controls which YouTube client yt-dlp impersonates. YouTube ties the media URL it
 hands out to the requesting client, and ffmpeg fetches that URL *separately* with its own
 headers - so most clients give ffmpeg a **403 Forbidden**. yt-dlp's own default (currently
 `ANDROID_VR`) is one of the broken ones. Passing yt-dlp's `http_headers` through to ffmpeg does
@@ -478,6 +478,12 @@ NOT fix it (tested). The symptom is nasty: the bot joins, announces the track, t
 from the queue instantly with no audio - because ffmpeg dying on the input looks to discord.py
 like an ordinary end-of-track. If playback breaks after a YouTube change, try other clients
 (`ios`, `tv`, `web_safari`, `mweb`, `web`) - it's config, no code change needed.
+History: `android` worked until 2026-12, then started returning "Requested format is not
+available" for everything (classified `no-format`). At that point only `visionos` (which had
+also become yt-dlp's own default) both resolved AND streamed in ffmpeg; `android_vr` still
+403'd. Test a client with a resolve plus an actual ffmpeg fetch - resolving alone proves nothing.
+yt-dlp also warns that no JS runtime is installed; if `visionos` starts needing signature
+solving, installing `deno` on the host is the likely next fix.
 
 **Never read `raw._process` after playback**: discord.py's `AudioPlayer.run()` calls the `after`
 callback and THEN `source.cleanup()`, which resets `_process` to `discord.utils.MISSING`. Our
@@ -610,7 +616,7 @@ announcements - neutral defaults in `DEFAULT_MESSAGES`, Kronk-voiced overrides i
 [x] Blocking web calls fixed: `ollama.web_search`/`web_fetch` are synchronous - they were called directly on the event loop and would freeze the whole bot on a cloud stall. Now offloaded via `asyncio.to_thread` + `asyncio.wait_for(WEB_TIMEOUT)`. They also short-circuit with a friendly message when `OLLAMA_API_KEY` is unset (tool can stay enabled in config). Root cause of the "Ollama error crashes the service" only bites once a key is added; the watchdog covers all other hang sources.
 [x] Voice playback: `!play <song|url>` streams YouTube audio into the caller's voice channel (`voice.py`), with a per-guild queue, skip/stop/leave/pause, idle auto-disconnect and leave-when-alone. See the "Voice Playback" section above.
 [x] Voice close code 4017 (DAVE): fixed by adding the `davey` dependency - see the DAVE note in the Voice Playback section. The host had ffmpeg/PyNaCl/yt-dlp fine (it cleared every `_unavailable_reason()` gate and reached the real voice handshake), it was purely the missing E2EE library.
-[x] Silent playback failure (bot joined, announced, instantly skipped, no audio, no error): yt-dlp's default `ANDROID_VR` client hands out media URLs that ffmpeg gets a 403 on. Fixed with `voice.player_clients: ["android"]` + real failure detection in `_play()`. See the player-client note in the Voice Playback section.
+[x] Silent playback failure (bot joined, announced, instantly skipped, no audio, no error): yt-dlp's default `ANDROID_VR` client hands out media URLs that ffmpeg gets a 403 on. Fixed with `voice.player_clients: ["android"]` + real failure detection in `_play()`. (Since 2026-12 `android` gets no formats at all; the default is now `["visionos"]`.) See the player-client note in the Voice Playback section.
 [ ] Live-verify voice playback on the deployed bot: after the `davey` and player-client fixes, confirm audio actually reaches a voice channel. Unit + mock-integration tested (queue order, skip, stop, idle disconnect, all `!play` gating paths) and yt-dlp search/stream-URL resolution verified against real YouTube, but no audio has been pushed to a real voice channel yet. Needs the Connect/Speak permissions.
 [ ] Standardise the command set: `voice.py` uses `!play`/`!skip`/… but `discord_logging.py` still uses `/setlogchannel` and `/clearlogchannel`, so the bot answers to two different prefixes (`!help` lists both, but it reads as an inconsistency). Settle on one (`!` avoids colliding with Discord's slash-command autocomplete popup) and move the log commands over. Each module still matches its own regex with `on_message` calling them in sequence - worth factoring into one shared dispatcher (name -> handler + help text) so adding a command is a single entry, the way `tools.py` does it. `COMMAND_HELP` is the first step of that: the help text already lives next to each module's regexes.
 [x] Playlist URLs queue the whole playlist (lazily resolved), `!p` alias, and failed streams are retried with resume - see the Voice Playback section. Live-verify the mid-song resume (`-ss` on a real YouTube stream) on the deployed bot; it's only been tested against a fake voice client.

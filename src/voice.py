@@ -87,7 +87,7 @@ LEAVE_WHEN_ALONE = True              # leave once the last human leaves the voic
 # that joins, announces, then vanishes from the queue instantly with no audio and no error.
 # Expect to revisit this list whenever YouTube changes things; it is config so it can be fixed
 # without a code change.
-PLAYER_CLIENTS: list[str] = ["android"]
+PLAYER_CLIENTS: list[str] = ["visionos"]
 # A track that "ends" faster than this never really played - see _play().
 MIN_PLAYBACK_SECONDS = 1.5
 # Ceiling on the voice handshake. Matters most on the LLM tool path: a hanging connect there
@@ -253,7 +253,7 @@ def configure(cfg: Optional[dict]) -> tuple[bool, str]:
     MAX_QUEUE = int(cfg.get("max_queue") or 0)
     IDLE_TIMEOUT = int(cfg.get("idle_timeout_seconds", 300))
     RESOLVE_TIMEOUT = int(cfg.get("resolve_timeout", 60))
-    PLAYER_CLIENTS = list(cfg.get("player_clients") or ["android"])
+    PLAYER_CLIENTS = list(cfg.get("player_clients") or ["visionos"])
     LEAVE_WHEN_ALONE = bool(cfg.get("leave_when_alone", True))
     STREAM_RETRIES = max(0, int(cfg.get("stream_retries", 2)))
 

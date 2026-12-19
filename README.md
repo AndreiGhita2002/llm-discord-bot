@@ -231,6 +231,13 @@ than deterministic, the report is a pass *rate*: treat a single run as noise.
 
 ## Changelog
 
+### v0.2.14
+
+- **Music works again**: YouTube stopped serving audio to the `android` client, so every
+  `!play` failed with "no playable audio came back". `voice.player_clients` now defaults to
+  `["visionos"]`, the one client that still both resolves and streams. A `config.yaml` that
+  sets `player_clients` itself still overrides this.
+
 ### v0.2.13
 
 - **Explicit songs play more often**: when a search's top YouTube result is age-restricted

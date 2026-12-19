@@ -256,10 +256,12 @@ voice:
   resolve_timeout: 60
   # Which YouTube client yt-dlp impersonates when resolving the media URL. YouTube ties the URL
   # to the requesting client and ffmpeg fetches it separately, so most clients give ffmpeg a 403
-  # (symptom: bot joins, announces the track, then instantly skips it in silence). yt-dlp's own
-  # default (ANDROID_VR) is one of the broken ones. If playback breaks after a YouTube change,
-  # try: android, ios, tv, web_safari, mweb, web.
-  player_clients: ["android"]
+  # (symptom: bot joins, announces the track, then instantly skips it in silence), and others
+  # get no formats at all ("Requested format is not available"). As of 2026-12 only visionos
+  # works: android/ios/web/web_safari/mweb/tv_simply/web_embedded give no formats, tv says
+  # "page needs to be reloaded", android_vr 403s in ffmpeg. If playback breaks after a YouTube
+  # change, try: "default" (yt-dlp's current pick), android, ios, tv, web_safari, mweb, web.
+  player_clients: ["visionos"]
   # A track whose stream fails (no audio, or it drops mid-song) is retried this many times with a
   # fresh media URL, resuming where it stopped, before the bot gives up on it. 0 = no retries.
   stream_retries: 2
